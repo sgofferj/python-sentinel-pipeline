@@ -1,9 +1,9 @@
 #!/bin/bash
 
-IMAGERY="/media/sgofferj/67f5b0d8-60ec-4880-bfc9-ea9ebdadeda9/Sat/output"
+IMAGERY="/run/media/sgofferj/67f5b0d8-60ec-4880-bfc9-ea9ebdadeda9/Sat/output"
 # Fallback for new UUID with trailing 1 (handle both mount variants)
 if [ ! -d "$IMAGERY" ]; then
-    ALT="/media/sgofferj/67f5b0d8-60ec-4880-bfc9-ea9ebdadeda91/Sat/output"
+    ALT="/run/media/sgofferj/67f5b0d8-60ec-4880-bfc9-ea9ebdadeda91/Sat/output"
     if [ -d "$ALT" ]; then IMAGERY="$ALT"; fi
 fi
 

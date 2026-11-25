@@ -16,7 +16,6 @@ Handles sensor fusion products like RADAR-BURN and TARGET-PROBE-V2.
 
 import json
 import os
-import subprocess
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,36 +40,6 @@ try:
     HAS_CUDA: bool = os.getenv("DISABLE_GPU", "false").lower() not in ("true", "1")
 except ImportError:
     HAS_CUDA = False
-
-
-def build_overviews_gdal(path: str) -> None:
-    """Uses gdaladdo for memory-efficient overview building."""
-    func.perf_logger.start_step(f"Fusion Overviews: {os.path.basename(path)}")
-    print(
-        f"Building overviews for {os.path.basename(path)} (External Process)...",
-        flush=True,
-    )
-    try:
-        subprocess.run(
-            [
-                "gdaladdo",
-                "-r",
-                "average",
-                "--config",
-                "GDAL_NUM_THREADS",
-                str(c.WORKERS),
-                path,
-                "2",
-                "4",
-                "8",
-                "16",
-            ],
-            check=True,
-            capture_output=True,
-        )
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        print(f"Warning: gdaladdo failed for {path}: {e}", flush=True)
-    func.perf_logger.end_step()
 
 
 def turbo_colormap(x_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -334,7 +303,8 @@ def fuse_radar_optical(
                     dst.write(s2_win_data, window=window)
 
         func.perf_logger.end_step()
-        build_overviews_gdal(out_path)
+        cog.convert_to_cog(out_path)
+        cog.ensure_overviews(out_path)
         meta.generate_sidecar(
             out_path,
             "FUSED-RADAR-BURN",
@@ -344,7 +314,6 @@ def fuse_radar_optical(
             orbit_direction=orb_dir,
             footprint=inter_geom,
         )
-        cog.convert_to_cog(out_path)
         return True
     except Exception as e:
         print(f"Error creating RADAR-BURN for {out_name}: {e}", flush=True)
@@ -489,7 +458,8 @@ def fuse_target_probe_v2(
                     dst.write(tci_data, window=window)
 
             func.perf_logger.end_step()
-            build_overviews_gdal(out_path)
+            cog.convert_to_cog(out_path)
+            cog.ensure_overviews(out_path)
             meta.generate_sidecar(
                 out_path,
                 "FUSED-TARGET-PROBE-V2",
@@ -499,7 +469,6 @@ def fuse_target_probe_v2(
                 orbit_direction=orb_dir,
                 footprint=inter_geom,
             )
-            cog.convert_to_cog(out_path)
             return True
     except Exception as e:
         print(f"Error creating TARGET-PROBE-V2 for {out_name}: {e}", flush=True)
@@ -651,7 +620,8 @@ def fuse_life_machine(
                     )
 
             func.perf_logger.end_step()
-            build_overviews_gdal(out_path)
+            cog.convert_to_cog(out_path)
+            cog.ensure_overviews(out_path)
             meta.generate_sidecar(
                 out_path,
                 "FUSED-LIFE-MACHINE",
@@ -661,7 +631,6 @@ def fuse_life_machine(
                 orbit_direction=orb_dir,
                 footprint=inter_geom,
             )
-            cog.convert_to_cog(out_path)
             return True
     except Exception as e:
         print(f"Error creating LIFE-MACHINE for {out_name}: {e}", flush=True)

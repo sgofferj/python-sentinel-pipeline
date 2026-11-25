@@ -22,6 +22,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional
 
@@ -36,6 +37,11 @@ import constants as c
 import functions as func
 import legends
 import metadata_engine as meta
+
+# Per-acquisition intermediates live in the configured (disk-backed) temp dir.
+_TMP: str = c.DIRS["TMP"]
+S2_10M: str = os.path.join(_TMP, "s2_10m.tif")
+S2_20M: str = os.path.join(_TMP, "s2_20m.tif")
 
 # --- AIS Correlator ---
 AIS_DIR = os.path.join(os.path.dirname(__file__), "ais-correlator")
@@ -128,8 +134,11 @@ def prepare(ds_obj: gdal.Dataset) -> None:
         "resampleAlg": gdal.GRA_Bilinear,
     }
 
-    gdal.Warp("/tmp/s2_10m.tif", sub10m, **warp_options)
-    master_info = gdal.Info("/tmp/s2_10m.tif", format="json")
+    gdal.Warp(S2_10M, sub10m, **warp_options)
+    if func.shutdown_requested():
+        func.perf_logger.end_step()
+        return
+    master_info = gdal.Info(S2_10M, format="json")
     bounds = master_info["cornerCoordinates"]
     out_bounds: List[float] = [
         bounds["lowerLeft"][0],
@@ -137,17 +146,20 @@ def prepare(ds_obj: gdal.Dataset) -> None:
         bounds["upperRight"][0],
         bounds["upperRight"][1],
     ]
-    gdal.Warp("/tmp/s2_20m.tif", sub20m, outputBounds=out_bounds, **warp_options)
+    gdal.Warp(S2_20M, sub20m, outputBounds=out_bounds, **warp_options)
 
     gc.collect()
     func.perf_logger.end_step()
 
 
 def cleanup() -> None:
-    """Removes intermediate temporary files."""
-    for f in ["/tmp/s2_10m.tif", "/tmp/s2_20m.tif"]:
+    """Removes this acquisition's S2 intermediates from the temp dir."""
+    for f in (S2_10M, S2_20M):
         if os.path.exists(f):
-            os.remove(f)
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
 
 def _apply_rdylgn(
@@ -371,7 +383,7 @@ def _render_internal(
         c.NDVI_PALETTE["b"],
     )
 
-    with rio.open("/tmp/s2_10m.tif") as src10, rio.open("/tmp/s2_20m.tif") as src20:
+    with rio.open(S2_10M) as src10, rio.open(S2_20M) as src20:
         v_prof = src10.profile.copy()
         v_prof.update(
             photometric="RGB",
@@ -421,11 +433,16 @@ def _render_internal(
 
         read_queue: queue.Queue = queue.Queue(maxsize=2)
         write_queue: queue.Queue = queue.Queue(maxsize=2)
+        render_errors: List[str] = []
 
         def reader_thread() -> None:
             try:
                 for r in range(0, src10.height, c.BLOCK_SIZE):
+                    if func.shutdown_requested():
+                        break
                     for col in range(0, src10.width, c.BLOCK_SIZE):
+                        if func.shutdown_requested():
+                            break
                         window = rio.windows.Window(
                             col,
                             r,
@@ -453,16 +470,29 @@ def _render_internal(
                                 out_shape=(window.height, window.width),
                             ),
                         }
-                        read_queue.put((window, bands), timeout=120)
-                read_queue.put(None, timeout=120)
+                        if not func.queue_put_stop(read_queue, (window, bands)):
+                            return
+                try:
+                    read_queue.put(None, timeout=5)
+                except queue.Full:
+                    pass
             except Exception as e:
                 print(f"\nCRITICAL: S2 Reader thread failed: {e}", flush=True)
-                read_queue.put(None)
+                render_errors.append(f"reader: {e}")
+                try:
+                    read_queue.put(None, timeout=5)
+                except queue.Full:
+                    pass
 
         def writer_thread() -> None:
             try:
                 while True:
-                    item = write_queue.get(timeout=120)
+                    try:
+                        item = write_queue.get(timeout=1)
+                    except queue.Empty:
+                        if func.shutdown_requested():
+                            break
+                        continue
                     if item is None:
                         write_queue.task_done()
                         break
@@ -476,6 +506,7 @@ def _render_internal(
                     write_queue.task_done()
             except Exception as e:
                 print(f"\nCRITICAL: S2 Writer thread failed: {e}", flush=True)
+                render_errors.append(f"writer: {e}")
 
         t_read = threading.Thread(target=reader_thread, daemon=True)
         t_write = threading.Thread(target=writer_thread, daemon=True)
@@ -499,15 +530,32 @@ def _render_internal(
                 res = np.power(res, 1 / gamma)
             return (res * 255).astype(np.uint8)
 
+        last_item_at = time.monotonic()
         while True:
             try:
-                item = read_queue.get(timeout=120)
+                item = read_queue.get(timeout=1)
             except queue.Empty:
-                print("\nCRITICAL: S2 Reader timed out (Deadlock?).", flush=True)
-                break
+                if func.shutdown_requested():
+                    print(
+                        "\nInterrupt received - stopping S2 render...",
+                        flush=True,
+                    )
+                    break
+                if time.monotonic() - last_item_at > 120:
+                    print(
+                        "\nCRITICAL: S2 Reader timed out (Deadlock?).",
+                        flush=True,
+                    )
+                    render_errors.append("reader timeout")
+                    break
+                continue
+            last_item_at = time.monotonic()
 
             if item is None:
-                write_queue.put(None, timeout=120)
+                try:
+                    write_queue.put(None, timeout=5)
+                except queue.Full:
+                    pass
                 read_queue.task_done()
                 break
 
@@ -706,16 +754,22 @@ def _render_internal(
                     )
 
                 gc.collect()
-                write_queue.put((window, results), timeout=120)
+                if not func.queue_put_stop(write_queue, (window, results)):
+                    if not func.shutdown_requested():
+                        render_errors.append("writer queue timeout")
+                    break
             except Exception as e:
                 print(f"\nCRITICAL: S2 processing loop failed: {e}", flush=True)
+                render_errors.append(f"processing: {e}")
                 break
 
             read_queue.task_done()
 
-        t_read.join()
-        t_write.join()
+        func.drain_and_join(read_queue, write_queue, t_read, t_write)
         vis_output_paths: List[str] = [h.name for h in v_handles.values()]
+        new_output_paths: List[str] = [
+            h.name for h in list(v_handles.values()) + list(a_handles.values())
+        ]
         for h in list(v_handles.values()) + list(a_handles.values()):
             if relative_orbit:
                 h.update_tags(RELATIVE_ORBIT_NUMBER=relative_orbit)
@@ -728,6 +782,27 @@ def _render_internal(
             h.close()
 
         func.perf_logger.end_step()
+
+        if render_errors or func.shutdown_requested():
+            for path in new_output_paths:
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
+        if render_errors and not func.shutdown_requested():
+            raise RuntimeError("S2 render failed: " + "; ".join(render_errors))
+
+        # A valid file may exist from a run that crashed before COG/sidecar
+        # finalization; keep it, but make sure it gets finalized now.
+        for path in visual_paths.values():
+            tif_path = path + ".tif"
+            if (
+                tif_path not in vis_output_paths
+                and func.output_exists(path)
+                and cog.needs_finalization(tif_path)
+            ):
+                vis_output_paths.append(tif_path)
 
         if vis_output_paths and not skip_overviews:
             # Memory Safety: We use max 2 parallel finalizers if not overriden.
@@ -766,7 +841,14 @@ def _render_internal(
             with ThreadPoolExecutor(
                 max_workers=min(len(vis_output_paths), max_finalizers)
             ) as executor:
-                executor.map(finalize_product, vis_output_paths)
+                list(executor.map(finalize_product, vis_output_paths))
+
+            incomplete = cog.verify_finalized(vis_output_paths, analytic_paths)
+            if incomplete:
+                raise RuntimeError(
+                    "S2 finalization incomplete: "
+                    + ", ".join(os.path.basename(p) for p in incomplete)
+                )
 
         legends.save_all_legends(c.DIRS["S1S2_LEGENDS"])
         gc.collect()
@@ -857,16 +939,31 @@ def run_pipeline(
     platform_match = re.search(r"(S2[ABC])_", product_uri)
     platform = platform_match.group(1) if platform_match else "S2"
 
-    prepare(ds_obj)
-    _render_internal(
-        v_paths,
-        a_paths,
-        cloud_cover=cloud_cover,
-        relative_orbit=rel_orbit,
-        orbit_direction=orbit_dir,
-        platform=platform,
-        footprint=footprint,
-    )
+    # Resume fast path: if everything requested is already complete, skip the
+    # expensive warp/render. AIS has extra outputs, so don't skip.
+    if "AIS" not in processes and cog.outputs_are_complete(v_paths, a_paths):
+        print(f"All requested outputs already complete for {name}, skipping.", flush=True)
+        legends.save_all_legends(c.DIRS["S1S2_LEGENDS"])
+        return
+
+    with func.graceful_shutdown():
+        try:
+            prepare(ds_obj)
+            if not func.shutdown_requested():
+                _render_internal(
+                    v_paths,
+                    a_paths,
+                    cloud_cover=cloud_cover,
+                    relative_orbit=rel_orbit,
+                    orbit_direction=orbit_dir,
+                    platform=platform,
+                    footprint=footprint,
+                )
+        finally:
+            # Always drop this acquisition's intermediates, even on error/Ctrl-C.
+            cleanup()
+        if func.shutdown_requested():
+            raise KeyboardInterrupt
 
     # AIS Correlation
     if "AIS" in processes and "TCI" in v_paths:
@@ -897,5 +994,3 @@ def run_pipeline(
                     print("No AIS data found for S2 product.")
             except Exception as e:
                 print(f"AIS Correlation failed: {e}")
-
-    cleanup()

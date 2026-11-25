@@ -29,6 +29,17 @@ mycop: Any = cop.connect(USERNAME, PASSWORD)
 
 USE_LOG: bool = os.getenv("USE_LOG", "true").lower() == "true"
 
+# Even when the search watermark is stale (no new products for weeks), never
+# look back further than this. Otherwise a stale `*_last.json` `time` lets old
+# products re-enter the search window and get re-downloaded/re-processed.
+MAX_LOOKBACK_DAYS: int = int(os.getenv("SEARCH_MAX_LOOKBACK_DAYS", "7"))
+
+
+def _bounded_start(start_date: str) -> str:
+    """Clamp a log-derived start date so a stale watermark cannot resurrect old products."""
+    floor = func.offset_timestamp(func.this_moment(), hours=MAX_LOOKBACK_DAYS * 24)
+    return floor if start_date < floor else start_date
+
 
 def load_log(sat: str) -> Optional[Dict[str, Any]]:
     """Loads the last search log for a satellite."""
@@ -42,23 +53,44 @@ def load_log(sat: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _file_title(feat: Dict[str, Any]) -> Optional[str]:
+    """Return the product title (filename) from a search feature, if present."""
+    props = feat.get("properties")
+    if isinstance(props, dict):
+        return props.get("title")
+    return None
+
+
 def update_last_run(sat: str, processed_files: List[Dict[str, Any]]) -> None:
     """
     Updates the JSON log by APPENDING newly processed files to the existing list.
     Ensures that files are only added to the 'already handled' list after successful processing.
+
+    Deduplicates by both catalog ID and title. Title matching is what lets a
+    `--downloaded` run (which only has locally-scanned directories, not catalog
+    IDs) suppress a later full search from re-downloading the same products.
+    The write is atomic so a crash cannot corrupt the resume watermark.
     """
     if not USE_LOG:
         return
 
     existing_log = load_log(sat) or {"time": "", "files": []}
     existing_files = existing_log.get("files", [])
-    existing_ids = {f["id"] for f in existing_files if "id" in f}
+    existing_ids = {f["id"] for f in existing_files if f.get("id")}
+    existing_titles = {_file_title(f) for f in existing_files if _file_title(f)}
 
     # Only add truly new files to the log
     new_entries = []
     for f in processed_files:
-        if f.get("id") not in existing_ids:
-            new_entries.append(f)
+        file_id = f.get("id")
+        title = _file_title(f)
+        if (file_id and file_id in existing_ids) or (title and title in existing_titles):
+            continue
+        new_entries.append(f)
+        if file_id:
+            existing_ids.add(file_id)
+        if title:
+            existing_titles.add(title)
 
     combined_files = existing_files + new_entries
 
@@ -68,8 +100,10 @@ def update_last_run(sat: str, processed_files: List[Dict[str, Any]]) -> None:
     }
 
     log_path: str = os.path.join(c.DIRS["DL"], f"{sat}_last.json")
-    with open(log_path, "w", encoding="utf-8") as f_out:
+    tmp_path: str = log_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f_out:
         json.dump(log_data, f_out, indent=4)
+    os.replace(tmp_path, log_path)
 
     print(
         f"Updated {sat} log: added {len(new_entries)} new files (Total handled: {len(combined_files)}).",
@@ -92,6 +126,7 @@ def search_s1(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
     # Start date logic: fallback to yesterday, but honor search log if USE_LOG is true
     start_date: str = os.getenv("S1_STARTDATE", func.yesterday())
     last_ids: List[str] = []
+    last_titles: set = set()
 
     if USE_LOG:
         log = load_log("s1")
@@ -99,8 +134,11 @@ def search_s1(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
             if not os.getenv("S1_STARTDATE"):
                 # Apply a 24-hour look-back to account for cataloging delays
                 log_time = log.get("time", start_date)
-                start_date = func.offset_timestamp(log_time, hours=24)
+                start_date = _bounded_start(func.offset_timestamp(log_time, hours=24))
             last_ids = [f["id"] for f in log.get("files", []) if "id" in f]
+            last_titles = {
+                t for f in log.get("files", []) if (t := _file_title(f))
+            }
 
     print(
         f"Searching S1 ({product_type}/{sensor_mode}) from {start_date} (Watermark: {log.get('time') if 'log' in locals() and log else 'N/A'})...",
@@ -122,9 +160,12 @@ def search_s1(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
             box_files: List[Dict[str, Any]] = []
             for feat in result["features"]:
                 if file_id := feat.get("id"):
+                    title = _file_title(feat)
                     if file_id in seen_ids:
                         continue
-                    if USE_LOG and file_id in last_ids:
+                    if USE_LOG and (
+                        file_id in last_ids or (title and title in last_titles)
+                    ):
                         continue
                     box_files.append(feat)
                     seen_ids.add(file_id)
@@ -152,6 +193,7 @@ def search_s2(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
 
     start_date: str = os.getenv("S2_STARTDATE", func.yesterday())
     last_ids: List[str] = []
+    last_titles: set = set()
 
     if USE_LOG:
         log = load_log("s2")
@@ -165,8 +207,11 @@ def search_s2(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
                 # 48h matches S3 and guarantees delayed products stay in window
                 # even if runs are 36h apart.
                 log_time = log.get("time", start_date)
-                start_date = func.offset_timestamp(log_time, hours=48)
+                start_date = _bounded_start(func.offset_timestamp(log_time, hours=48))
             last_ids = [f["id"] for f in log.get("files", []) if "id" in f]
+            last_titles = {
+                t for f in log.get("files", []) if (t := _file_title(f))
+            }
 
     # S2 search area is the union of all BBOXes (Suomenlahti + MK1 + home = ~800km wide).
     # With maxRecords=10 the CDSE $top is per-box but still too small when the box is
@@ -196,9 +241,12 @@ def search_s2(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
             box_candidates: List[Dict[str, Any]] = []
             for feat in result["features"]:
                 if file_id := feat.get("id"):
+                    title = _file_title(feat)
                     if file_id in seen_ids:
                         continue
-                    if USE_LOG and file_id in last_ids:
+                    if USE_LOG and (
+                        file_id in last_ids or (title and title in last_titles)
+                    ):
                         continue
                     box_candidates.append(feat)
 
@@ -241,14 +289,18 @@ def search_s3(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
 
     start_date: str = os.getenv("S3_STARTDATE", func.yesterday())
     last_ids: List[str] = []
+    last_titles: set = set()
 
     if USE_LOG:
         log = load_log("s3")
         if log:
             if not os.getenv("S3_STARTDATE"):
                 log_time = log.get("time", start_date)
-                start_date = func.offset_timestamp(log_time, hours=48)
+                start_date = _bounded_start(func.offset_timestamp(log_time, hours=48))
             last_ids = [f["id"] for f in log.get("files", []) if "id" in f]
+            last_titles = {
+                t for f in log.get("files", []) if (t := _file_title(f))
+            }
 
     # CDSE returns mixed product types — RBT is only ~15% of results, so fetch a
     # generous sample to reliably get max_records RBT products after filtering
@@ -286,7 +338,9 @@ def search_s3(boxes: List[str]) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
                 if file_id := feat.get("id"):
                     if file_id in seen_ids:
                         continue
-                    if USE_LOG and file_id in last_ids:
+                    if USE_LOG and (
+                        file_id in last_ids or (title and title in last_titles)
+                    ):
                         continue
                     box_candidates.append(feat)
 

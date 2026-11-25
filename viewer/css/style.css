@@ -702,7 +702,10 @@ body.sidebar-collapsed .sidebar-toggle-btn svg {
     gap: 6px;
     pointer-events: auto;
     height: 20px;
-    width: 280px; /* Increased width to handle full EPSG:4326 string */
+    width: auto; /* Grows with zoom/res/bbox content */
+    max-width: calc(100% - 40px);
+    white-space: nowrap;
+    overflow: hidden;
     justify-content: center;
 }
 

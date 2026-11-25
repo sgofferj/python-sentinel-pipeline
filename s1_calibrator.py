@@ -20,6 +20,7 @@ import glob
 import os
 import queue
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -448,6 +449,8 @@ class S1Calibrator:  # pylint: disable=too-few-public-methods
                     # Open source subdataset for reading original DN
                     with rio.open(sds_string) as t_src:
                         for row_off in range(0, height, block_size):
+                            if func.shutdown_requested():
+                                break
                             rows = min(block_size, height - row_off)
                             window = Window(0, row_off, width, rows)
                             dn = t_src.read(1, window=window).astype(np.float32)
@@ -466,22 +469,38 @@ class S1Calibrator:  # pylint: disable=too-few-public-methods
                                     noise_block = noise_range_block * az_slice
                                 else:
                                     noise_block = noise_range_block
-                                read_queue.put(
-                                    (window, dn, cal_block, noise_block), timeout=120
-                                )
+                                if not func.queue_put_stop(
+                                    read_queue,
+                                    (window, dn, cal_block, noise_block),
+                                ):
+                                    return
                             else:
-                                read_queue.put((window, dn, row_off, rows), timeout=120)
-                        read_queue.put(None, timeout=120)
+                                if not func.queue_put_stop(
+                                    read_queue, (window, dn, row_off, rows)
+                                ):
+                                    return
+                        try:
+                            read_queue.put(None, timeout=5)
+                        except queue.Full:
+                            pass
                 except Exception as e:
                     print(f"\nCRITICAL: Reader thread failed: {e}", flush=True)
                     import traceback as _tb
                     _tb.print_exc()
-                    read_queue.put(None)
+                    try:
+                        read_queue.put(None, timeout=5)
+                    except queue.Full:
+                        pass
 
             def writer_thread(dst_handle: Any) -> None:
                 try:
                     while True:
-                        item = write_queue.get(timeout=120)
+                        try:
+                            item = write_queue.get(timeout=1)
+                        except queue.Empty:
+                            if func.shutdown_requested():
+                                break
+                            continue
                         if item is None:
                             write_queue.task_done()
                             break
@@ -496,17 +515,31 @@ class S1Calibrator:  # pylint: disable=too-few-public-methods
             t_read.start()
             t_write.start()
 
+            last_item_at = time.monotonic()
             while True:
                 try:
-                    item = read_queue.get(timeout=120)
+                    item = read_queue.get(timeout=1)
                 except queue.Empty:
-                    print(
-                        "\nCRITICAL: Reader thread timed out (Deadlock?).", flush=True
-                    )
-                    break
+                    if func.shutdown_requested():
+                        print(
+                            "\nInterrupt received - stopping calibration...",
+                            flush=True,
+                        )
+                        break
+                    if time.monotonic() - last_item_at > 120:
+                        print(
+                            "\nCRITICAL: Reader thread timed out (Deadlock?).",
+                            flush=True,
+                        )
+                        break
+                    continue
+                last_item_at = time.monotonic()
 
                 if item is None:
-                    write_queue.put(None, timeout=120)
+                    try:
+                        write_queue.put(None, timeout=5)
+                    except queue.Full:
+                        pass
                     read_queue.task_done()
                     break
 
@@ -593,7 +626,8 @@ class S1Calibrator:  # pylint: disable=too-few-public-methods
                             1e-9,
                         ).astype(np.float32)
 
-                    write_queue.put((window, sigma0), timeout=120)
+                    if not func.queue_put_stop(write_queue, (window, sigma0)):
+                        break
                 except Exception as e:
                     print(f"\nCRITICAL: Calibration loop failed: {e}", flush=True)
                     import traceback as _tb2
@@ -607,8 +641,7 @@ class S1Calibrator:  # pylint: disable=too-few-public-methods
                 )
                 read_queue.task_done()
 
-            t_read.join()
-            t_write.join()
+            func.drain_and_join(read_queue, write_queue, t_read, t_write)
 
             if build_ov:
                 func.perf_logger.start_step(

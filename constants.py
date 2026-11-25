@@ -29,9 +29,21 @@ DATA_DIR: str = os.getenv("DATA_DIR", BASE_DIR)
 TARGET_DIR: str = os.getenv("TARGET_DIR", os.path.join(DATA_DIR, "output"))
 OUT_BASE: str = TARGET_DIR
 
+# Intermediates are several GB (S1 especially), so keep them OFF tmpfs: a
+# RAM-backed /tmp exhausts the user quota and competes with system memory.
+# Default: XDG cache dir on the main disk; override with TMP_DIR.
+_CACHE_HOME: str = os.getenv(
+    "XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache")
+)
+TMP_DIR: str = os.path.abspath(
+    os.path.expanduser(
+        os.getenv("TMP_DIR", os.path.join(_CACHE_HOME, "sentinel-pipeline", "tmp"))
+    )
+)
+
 DIRS: Dict[str, str] = {
     "DL": os.path.join(DATA_DIR, "temp"),
-    "TMP": "/tmp",
+    "TMP": TMP_DIR,
     "OUT": OUT_BASE,
     # --- VISUAL (8-bit RGBA for Leaflet) ---
     "VIS_S1_VV": os.path.join(OUT_BASE, "visual/s1/vv"),
@@ -72,6 +84,13 @@ for directory in DIRS.values():
     if not os.path.exists(directory):
         print(f"{directory} does not exist - creating...", flush=True)
         os.makedirs(directory, exist_ok=True)
+
+# Point Python's tempfile and GDAL scratch space at the same user dir so no
+# library silently falls back to the RAM-backed /tmp.
+os.environ["TMPDIR"] = TMP_DIR
+os.environ["CPL_TMPDIR"] = TMP_DIR
+
+print(f"Using {TMP_DIR} for temporary files", flush=True)
 
 # ----- Parallelism -------------------------------------------------
 # Default to 2 workers for 16GB systems, overridable via env

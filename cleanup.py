@@ -864,6 +864,58 @@ def cleanup_source_data(products: List[Dict[str, Any]], dry_run: bool = True) ->
     )
 
 
+def remove_source_product(product_path: str, dry_run: bool = False) -> bool:
+    """Remove one source product directory after it was processed successfully.
+
+    Only ever operates inside DIRS['DL'] and only on .SAFE/.SEN3 directories,
+    so a bad caller cannot delete an arbitrary path. Returns True when the
+    directory is gone (or was already absent).
+    """
+    dl_root = os.path.realpath(c.DIRS["DL"])
+    target = os.path.realpath(product_path)
+
+    try:
+        inside_dl = os.path.commonpath([dl_root, target]) == dl_root
+    except ValueError:
+        inside_dl = False
+    if not inside_dl or target == dl_root:
+        print(
+            f"Refusing to remove source outside {dl_root}: {product_path}",
+            flush=True,
+        )
+        return False
+
+    base = os.path.basename(target)
+    if not (base.endswith(".SAFE") or base.endswith(".SEN3")):
+        print(f"Refusing to remove non-source directory: {product_path}", flush=True)
+        return False
+
+    if not os.path.exists(target):
+        return True
+
+    zip_path = target + ".zip"
+
+    if dry_run:
+        print(f"[DRY-RUN] Would remove processed source: {base}", flush=True)
+        if os.path.exists(zip_path):
+            print(f"[DRY-RUN] Would remove archive: {base}.zip", flush=True)
+        return True
+
+    try:
+        print(f"Removing processed source: {base}", flush=True)
+        shutil.rmtree(target)
+    except OSError as e:
+        print(f"Error removing processed source {base}: {e}", flush=True)
+        return False
+
+    if os.path.exists(zip_path):
+        try:
+            os.remove(zip_path)
+        except OSError as e:
+            print(f"Warning: could not remove archive {base}.zip: {e}", flush=True)
+    return True
+
+
 def cleanup_all_source_data(dry_run: bool = True) -> None:
     """Removes ALL source .SAFE and .SEN3 directories from DIRS['DL'].
 
@@ -1206,22 +1258,25 @@ def cleanup_temp_files(dry_run: bool = True) -> None:
     print(f"\n--- {action} stale temporary files ---", flush=True)
     total = 0
 
-    # 1. Known /tmp/ intermediates by exact name
-    tmp_dir = "/tmp"
-    for name in STALE_TMP_PATTERNS:
-        path = os.path.join(tmp_dir, name)
-        if os.path.exists(path):
-            if dry_run:
-                print(f"  [DRY-RUN] Would remove {path}", flush=True)
-            else:
-                try:
-                    os.remove(path)
-                    total += 1
-                except OSError as e:
-                    print(f"  Error removing {path}: {e}", flush=True)
+    # 1. Known intermediates by exact name (configured temp dir + legacy /tmp)
+    tmp_dirs = [c.DIRS["TMP"]]
+    if "/tmp" not in tmp_dirs:
+        tmp_dirs.append("/tmp")
+    for tmp_dir in tmp_dirs:
+        for name in STALE_TMP_PATTERNS:
+            path = os.path.join(tmp_dir, name)
+            if os.path.exists(path):
+                if dry_run:
+                    print(f"  [DRY-RUN] Would remove {path}", flush=True)
+                else:
+                    try:
+                        os.remove(path)
+                        total += 1
+                    except OSError as e:
+                        print(f"  Error removing {path}: {e}", flush=True)
 
-    # 2. *.grid.tif GPU warp grids (anywhere under /tmp or output)
-    for root in [tmp_dir, c.DIRS["OUT"]]:
+    # 2. *.grid.tif GPU warp grids (anywhere under temp dirs or output)
+    for root in [*tmp_dirs, c.DIRS["OUT"]]:
         total += glob_remove(".grid.tif", root, dry_run)
 
     # 3. COG finalizer orphans: *.tmp.tif, *.tmp.json, *.ovr.tmp, *.tif.tmp, etc.

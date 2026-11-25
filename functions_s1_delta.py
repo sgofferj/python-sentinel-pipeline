@@ -143,12 +143,14 @@ def _compute_delta_pair(
     tmp_old = None
     tmp_vh = None
     try:
-        fd, tmp_new = tempfile.mkstemp(suffix="_delta_new.tif")
+        fd, tmp_new = tempfile.mkstemp(suffix="_delta_new.tif", dir=c.DIRS["TMP"])
         os.close(fd)
-        fd, tmp_old = tempfile.mkstemp(suffix="_delta_old.tif")
+        fd, tmp_old = tempfile.mkstemp(suffix="_delta_old.tif", dir=c.DIRS["TMP"])
         os.close(fd)
         if vh_new and os.path.exists(vh_new):
-            fd, tmp_vh = tempfile.mkstemp(suffix="_delta_vh.tif")
+            fd, tmp_vh = tempfile.mkstemp(
+                suffix="_delta_vh.tif", dir=c.DIRS["TMP"]
+            )
             os.close(fd)
 
         if not _warp_crop_to_roi(ana_new, bbox_str, tmp_new):

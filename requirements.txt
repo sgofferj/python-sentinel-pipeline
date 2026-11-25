@@ -12,3 +12,5 @@ skyfield
 atproto
 Pillow
 pillow-heif
+scipy
+lxml

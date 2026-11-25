@@ -39,6 +39,9 @@ import functions as func
 import legends
 import metadata_engine as meta
 
+# Per-acquisition intermediates live in the configured (disk-backed) temp dir.
+S3_BT: str = os.path.join(c.DIRS["TMP"], "s3_bt.tif")
+
 # S3 SLSTR band configuration: band_id -> (netcdf_suffix, geodetic_grid)
 # Suffix: the part after "BT_" in the NetCDF filename
 # Geodetic grid: the grid name for the tie-point file (geodetic_{grid}.nc)
@@ -347,7 +350,7 @@ def prepare(product_dir: str) -> None:
     func.perf_logger.start_step("S3 Warp (EPSG:3857)")
     print("Reprojecting S3 SLSTR thermal bands to EPSG:3857...", flush=True)
 
-    out_path = "/tmp/s3_bt.tif"
+    out_path = S3_BT
 
     success = _s3_warp_bands_kdtree(product_dir, ["S7", "S8", "S9"], out_path)
 
@@ -361,11 +364,12 @@ def prepare(product_dir: str) -> None:
 
 
 def cleanup() -> None:
-    """Removes intermediate temporary files."""
-    for pattern in ["s3_bt.tif"]:
-        path = f"/tmp/{pattern}"
-        if os.path.exists(path):
-            os.remove(path)
+    """Removes this acquisition's S3 intermediates from the temp dir."""
+    if os.path.exists(S3_BT):
+        try:
+            os.remove(S3_BT)
+        except OSError:
+            pass
 
 
 def _bt_colormap(
@@ -432,9 +436,9 @@ def _render_internal(
     func.perf_logger.start_step("S3 Single-Pass Render")
     print("Starting S3 thermal render...", flush=True)
 
-    bt_path = "/tmp/s3_bt.tif"
+    bt_path = S3_BT
     if not os.path.exists(bt_path):
-        print("ERROR: No BT stack available at /tmp/s3_bt.tif", flush=True)
+        print(f"ERROR: No BT stack available at {bt_path}", flush=True)
         func.perf_logger.end_step()
         return
 
@@ -487,88 +491,117 @@ def _render_internal(
 
         block_size = c.BLOCK_SIZE
         fire_detected = False
+        render_error: Optional[str] = None
 
-        for r in range(0, src.height, block_size):
-            for col in range(0, src.width, block_size):
-                window = rio.windows.Window(
-                    col,
-                    r,
-                    min(block_size, src.width - col),
-                    min(block_size, src.height - r),
-                )
-
-                # Read thermal bands: S7=1, S8=2, S9=3
-                s7 = src.read(1, window=window).astype(np.float32)
-                s8 = src.read(2, window=window).astype(np.float32)
-                s9 = src.read(3, window=window).astype(np.float32)
-
-                results = {}
-
-                # Alpha mask: valid data pixels (non-zero in any band)
-                alpha = np.where((s7 > 0) & (s8 > 0) & (s9 > 0), 255, 0).astype(
-                    np.uint8
-                )
-
-                if "BT" in v_handles:
-                    # Brightness Temperature — single-band colormap matching legend.
-                    # Uses mean of S7/S8/S9 to reduce per-pixel noise, mapped through
-                    # thermal colormap (black→blue→white→orange→dark red).
-                    # Inside-swath alpha is forced to 255 (opaque) — the colormap's
-                    # own alpha (based on BT threshold) is discarded. Outside swath
-                    # (all bands = 0 from KD-tree distance cutoff) is transparent,
-                    # clipping the tile to the curved swath boundary.
-                    bt_mean = (s7 + s8 + s9) / 3.0
-                    bt_rgba = _bt_colormap(bt_mean)
-                    bt_rgba[3] = alpha
-                    results["BT_VIS"] = np.stack(bt_rgba, axis=0)
-
-                if "FIRE" in v_handles:
-                    # Fire detection using hot-body colormap
-                    # Use S7 (3.74µm MIR) as primary fire band.
-                    # Alpha is transparent for cold backgrounds.
-                    fire_rgba = _fire_colormap(
-                        s7,
-                        vmin=c.S3_FIRE_THRESHOLD,
-                        vmax=380.0,
+        try:
+            for r in range(0, src.height, block_size):
+                for col in range(0, src.width, block_size):
+                    window = rio.windows.Window(
+                        col,
+                        r,
+                        min(block_size, src.width - col),
+                        min(block_size, src.height - r),
                     )
-                    # Mask cold cloud pixels using S8 (10.85µm).
-                    # During daytime S7 has a strong reflected solar component,
-                    # making cirrus/cloud tops appear warm (310-330K) and
-                    # triggering false fire detections. S8 sees cold cloud tops
-                    # at 10.85µm, unaffected by solar reflection.
-                    cold_cloud = s8 < c.S3_CLOUD_TEMP_THRESHOLD
-                    fire_rgba[3][cold_cloud] = 0
-                    if not fire_detected and np.any(fire_rgba[3] > 0):
-                        fire_detected = True
-                    results["FIRE_VIS"] = np.stack(fire_rgba, axis=0)
 
-                if "BT_ANA" in a_handles:
-                    results["BT_ANA"] = s7
+                    # Read thermal bands: S7=1, S8=2, S9=3
+                    s7 = src.read(1, window=window).astype(np.float32)
+                    s8 = src.read(2, window=window).astype(np.float32)
+                    s9 = src.read(3, window=window).astype(np.float32)
 
-                gc.collect()
+                    results = {}
 
-                for p, h in v_handles.items():
-                    if f"{p}_VIS" in results:
-                        h.write(results[f"{p}_VIS"], window=window)
-                for p, h in a_handles.items():
-                    if f"{p}_ANA" in results:
-                        h.write(results[f"{p}_ANA"], 1, window=window)
+                    # Alpha mask: valid data pixels (non-zero in any band)
+                    alpha = np.where((s7 > 0) & (s8 > 0) & (s9 > 0), 255, 0).astype(
+                        np.uint8
+                    )
 
-        vis_output_paths = [h.name for h in v_handles.values()]
-        for h in list(v_handles.values()) + list(a_handles.values()):
-            if platform:
-                h.update_tags(SATELLITE=platform)
-            if orbit_direction:
-                h.update_tags(PASS_DIRECTION=orbit_direction)
-            if cloud_cover is not None:
-                h.update_tags(CLOUD_COVERAGE_ASSESSMENT=str(cloud_cover))
-            h.close()
+                    if "BT" in v_handles:
+                        # Brightness Temperature — single-band colormap matching legend.
+                        # Uses mean of S7/S8/S9 to reduce per-pixel noise, mapped through
+                        # thermal colormap (black→blue→white→orange→dark red).
+                        # Inside-swath alpha is forced to 255 (opaque) — the colormap's
+                        # own alpha (based on BT threshold) is discarded. Outside swath
+                        # (all bands = 0 from KD-tree distance cutoff) is transparent,
+                        # clipping the tile to the curved swath boundary.
+                        bt_mean = (s7 + s8 + s9) / 3.0
+                        bt_rgba = _bt_colormap(bt_mean)
+                        bt_rgba[3] = alpha
+                        results["BT_VIS"] = np.stack(bt_rgba, axis=0)
+
+                    if "FIRE" in v_handles:
+                        # Fire detection using hot-body colormap
+                        # Use S7 (3.74µm MIR) as primary fire band.
+                        # Alpha is transparent for cold backgrounds.
+                        fire_rgba = _fire_colormap(
+                            s7,
+                            vmin=c.S3_FIRE_THRESHOLD,
+                            vmax=380.0,
+                        )
+                        # Mask cold cloud pixels using S8 (10.85µm).
+                        # During daytime S7 has a strong reflected solar component,
+                        # making cirrus/cloud tops appear warm (310-330K) and
+                        # triggering false fire detections. S8 sees cold cloud tops
+                        # at 10.85µm, unaffected by solar reflection.
+                        cold_cloud = s8 < c.S3_CLOUD_TEMP_THRESHOLD
+                        fire_rgba[3][cold_cloud] = 0
+                        if not fire_detected and np.any(fire_rgba[3] > 0):
+                            fire_detected = True
+                        results["FIRE_VIS"] = np.stack(fire_rgba, axis=0)
+
+                    if "BT_ANA" in a_handles:
+                        results["BT_ANA"] = s7
+
+                    gc.collect()
+
+                    for p, h in v_handles.items():
+                        if f"{p}_VIS" in results:
+                            h.write(results[f"{p}_VIS"], window=window)
+                    for p, h in a_handles.items():
+                        if f"{p}_ANA" in results:
+                            h.write(results[f"{p}_ANA"], 1, window=window)
+        except Exception as e:
+            render_error = str(e)
+            print(f"\nCRITICAL: S3 processing loop failed: {e}", flush=True)
+        finally:
+            vis_output_paths = [h.name for h in v_handles.values()]
+            new_output_paths = [
+                h.name for h in list(v_handles.values()) + list(a_handles.values())
+            ]
+            for h in list(v_handles.values()) + list(a_handles.values()):
+                if platform:
+                    h.update_tags(SATELLITE=platform)
+                if orbit_direction:
+                    h.update_tags(PASS_DIRECTION=orbit_direction)
+                if cloud_cover is not None:
+                    h.update_tags(CLOUD_COVERAGE_ASSESSMENT=str(cloud_cover))
+                h.close()
+
+        if render_error:
+            for path in new_output_paths:
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
+            func.perf_logger.end_step()
+            raise RuntimeError(f"S3 render failed: {render_error}")
 
         if "FIRE" in v_handles and not fire_detected:
             fire_path = v_handles["FIRE"].name
             if os.path.exists(fire_path):
                 os.remove(fire_path)
             vis_output_paths = [p for p in vis_output_paths if p != fire_path]
+
+        # A valid file may exist from a run that crashed before COG/sidecar
+        # finalization; keep it, but make sure it gets finalized now.
+        for path in visual_paths.values():
+            tif_path = path + ".tif"
+            if (
+                tif_path not in vis_output_paths
+                and func.output_exists(path)
+                and cog.needs_finalization(tif_path)
+            ):
+                vis_output_paths.append(tif_path)
 
         func.perf_logger.end_step()
 
@@ -594,7 +627,14 @@ def _render_internal(
             with ThreadPoolExecutor(
                 max_workers=min(len(vis_output_paths), max_finalizers)
             ) as executor:
-                executor.map(finalize_product, vis_output_paths)
+                list(executor.map(finalize_product, vis_output_paths))
+
+            incomplete = cog.verify_finalized(vis_output_paths, analytic_paths)
+            if incomplete:
+                raise RuntimeError(
+                    "S3 finalization incomplete: "
+                    + ", ".join(os.path.basename(p) for p in incomplete)
+                )
 
         legends.save_all_legends(c.DIRS["S1S2_LEGENDS"])
         gc.collect()
@@ -646,13 +686,25 @@ def run_pipeline(
             a_paths[p] = f"{c.DIRS[f'ANA_S3_{p}']}/{name}-{p}"
 
     if v_paths or a_paths:
-        prepare(product_dir)
-        _render_internal(
-            v_paths,
-            a_paths,
-            platform=platform,
-            orbit_direction=orbit_dir,
-            cloud_cover=cloud_cover,
-        )
+        # Resume fast path: if everything requested is already complete, skip
+        # the expensive warp/render.
+        if cog.outputs_are_complete(v_paths, a_paths):
+            print(
+                f"All requested outputs already complete for {name}, skipping.",
+                flush=True,
+            )
+            legends.save_all_legends(c.DIRS["S1S2_LEGENDS"])
+            return
 
-    cleanup()
+        try:
+            prepare(product_dir)
+            _render_internal(
+                v_paths,
+                a_paths,
+                platform=platform,
+                orbit_direction=orbit_dir,
+                cloud_cover=cloud_cover,
+            )
+        finally:
+            # Always drop this acquisition's intermediates, even on error/Ctrl-C.
+            cleanup()

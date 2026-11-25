@@ -13,8 +13,11 @@
 General utility functions and Performance Logging for the Sentinel pipeline.
 """
 
+import contextlib
 import json
 import os
+import queue
+import signal
 import subprocess
 import threading
 import time
@@ -74,6 +77,86 @@ def gpu_calc_idx(ba: np.ndarray, bb: np.ndarray, alpha_mask: np.ndarray) -> np.n
     del ba_g, bb_g, mask_g, denom_g, idx_g
     m_pool.free_all_blocks()
     return res
+
+
+# ----- Graceful Shutdown -------------------------------------------
+# Raising KeyboardInterrupt in the main thread while a rasterio/libtiff writer
+# thread is mid-write makes interpreter teardown free the dataset under the
+# writer, which segfaults. During threaded I/O we instead record the request
+# and let the render loops drain and join their workers.
+
+_shutdown_requested = threading.Event()
+
+
+def _handle_shutdown_signal(signum: int, frame: Any) -> None:
+    _shutdown_requested.set()
+
+
+@contextlib.contextmanager
+def graceful_shutdown():
+    """Defer SIGINT/SIGTERM while threaded raster I/O is in flight."""
+    if threading.current_thread() is not threading.main_thread():
+        # signal.signal() only works from the main thread; keep default handling.
+        yield
+        return
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    _shutdown_requested.clear()
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+
+def shutdown_requested() -> bool:
+    """True if SIGINT/SIGTERM was received inside a graceful_shutdown block."""
+    return _shutdown_requested.is_set()
+
+
+def queue_put_stop(
+    q: "queue.Queue", item: Any, timeout: float = 1.0, max_wait: float = 120.0
+) -> bool:
+    """Put item unless shutdown was requested. Returns False if aborted."""
+    deadline = time.monotonic() + max_wait
+    while not _shutdown_requested.is_set():
+        try:
+            q.put(item, timeout=timeout)
+            return True
+        except queue.Full:
+            if time.monotonic() >= deadline:
+                return False
+            continue
+    return False
+
+
+def drain_and_join(
+    read_q: "queue.Queue",
+    write_q: "queue.Queue",
+    t_read: threading.Thread,
+    t_write: threading.Thread,
+    timeout: float = 300.0,
+) -> None:
+    """Stop workers and join them before the caller closes datasets.
+
+    If a worker refuses to stop (stuck in a C call), exit immediately without
+    running Python teardown — otherwise the interpreter can segfault while
+    freeing a dataset the worker is still using.
+    """
+    try:
+        write_q.put(None, timeout=5)
+    except queue.Full:
+        pass
+    t_read.join(timeout=timeout)
+    t_write.join(timeout=timeout)
+    if t_read.is_alive() or t_write.is_alive():
+        print(
+            "\nFATAL: render workers did not stop; exiting to avoid a crash.",
+            flush=True,
+        )
+        os._exit(130)
 
 
 # ----- Performance Logging -----------------------------------------
@@ -370,13 +453,50 @@ def get_window(
     return win.intersection(Window(0, 0, width, height))
 
 
+def raster_is_valid(path: str) -> bool:
+    """Validate a raster by opening it and touching the last block of each band.
+
+    A TIFF truncated by an interrupted render can still have a parseable
+    header, so a size check alone is not enough. Reading the bottom-right
+    pixel forces GDAL to access the final tile/block, which is where an
+    interrupted sequential write normally leaves the file incomplete.
+    """
+    try:
+        ds = gdal.Open(path, gdal.GA_ReadOnly)
+        if ds is None:
+            return False
+        width, height, count = ds.RasterXSize, ds.RasterYSize, ds.RasterCount
+        if width <= 0 or height <= 0 or count <= 0:
+            return False
+        for band_idx in range(1, count + 1):
+            band = ds.GetRasterBand(band_idx)
+            if band is None:
+                return False
+            if band.ReadRaster(width - 1, height - 1, 1, 1) is None:
+                return False
+        ds = None
+        return True
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        print(f"WARNING: Invalid raster {path}: {exc}", flush=True)
+        return False
+
+
 def output_exists(name: str) -> bool:
-    """Checks if output file exists and is not empty (min 100KB for safety)."""
+    """Checks if an output exists, is non-trivial and is a valid raster.
+
+    Used as the resume check: only files that GDAL can open and read from are
+    considered complete, so a partially written file from a crashed run is
+    re-rendered instead of being silently skipped.
+    """
     full_path: str = f"{name}.tif"
-    if os.path.exists(full_path):
-        if (os.path.getsize(full_path) / 1024) > 100:
-            return True
-    return False
+    if not os.path.exists(full_path):
+        return False
+    if (os.path.getsize(full_path) / 1024) <= 100:
+        return False
+    if not raster_is_valid(full_path):
+        print(f"Existing output is invalid, will re-render: {full_path}", flush=True)
+        return False
+    return True
 
 
 def write_tiff_rgb(ds_arr: np.ndarray, profile: Dict[str, Any], name: str) -> None:

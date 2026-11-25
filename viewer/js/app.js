@@ -229,13 +229,33 @@ function updateGroupMarkers() {
     });
 }
 
+function formatResolution(r) {
+    // View resolution is EPSG:3857 metres per CSS pixel. True ground
+    // sampling varies with latitude, hence "approximate".
+    if (r >= 1000) return '~' + (r / 1000).toFixed(1) + ' km/px';
+    if (r >= 100) return '~' + r.toFixed(0) + ' m/px';
+    if (r >= 10) return '~' + r.toFixed(1) + ' m/px';
+    return '~' + r.toFixed(2) + ' m/px';
+}
+
 function updateBBoxWidget() {
     const el = document.getElementById('bbox-value');
     if (!el || !map) return;
-    const extent = map.getView().calculateExtent(map.getSize());
+    const view = map.getView();
+    const extent = view.calculateExtent(map.getSize());
     const bbox = ol.proj.transformExtent(extent, 'EPSG:3857', 'EPSG:4326');
     // Format: minLon,minLat,maxLon,maxLat with 4 decimal places
     el.innerText = bbox.map(v => v.toFixed(4)).join(',');
+    const zoomEl = document.getElementById('zoom-value');
+    if (zoomEl) {
+        const z = view.getZoom();
+        zoomEl.innerText = (z == null) ? '-' : z.toFixed(1);
+    }
+    const resEl = document.getElementById('res-value');
+    if (resEl) {
+        const r = view.getResolution();
+        resEl.innerText = (r == null) ? '-' : formatResolution(r);
+    }
 }
 
 function initMap() {
@@ -1167,6 +1187,19 @@ async function toggleLayer(l, vis, el, isRestoring = false) {
         } catch (err) { el.classList.remove('active', 'loading'); el.querySelector('input').checked = false; updateGroupMarkers(); document.getElementById('map-spinner').style.display = 'none'; }
     } else {
         el.classList.remove('active', 'loading');
-        if (activeLayers[path]) { activeLayers[path].layer.setVisible(false); updateLegends(); updateGroupMarkers(); updateFireOpacityArea(); updateRadarOpacityArea(); if (!isRestoring) saveSettings(); }
+        const o = activeLayers[path];
+        if (o) {
+            // Fully dispose (not just hide): each S1/S2 COG holds hundreds of MB
+            // of decoded tiles + GPU textures. Hiding alone accumulates sources
+            // across layer switches until the tab freezes.
+            map.removeLayer(o.layer);
+            try {
+                const src = o.layer.getSource();
+                if (src && typeof src.dispose === 'function') src.dispose();
+                if (typeof o.layer.dispose === 'function') o.layer.dispose();
+            } catch (e) {}
+            delete activeLayers[path];
+            updateLegends(); updateGroupMarkers(); updateFireOpacityArea(); updateRadarOpacityArea(); if (!isRestoring) saveSettings();
+        }
     }
 }
