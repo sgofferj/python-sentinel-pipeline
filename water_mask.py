@@ -21,8 +21,14 @@ import pyproj
 
 # SeaVox V19 single-feature polygon, Gulf of Finland 22.89,59.21-30.34,60.74, 9152 pts
 SEAVOX_PATH = "/home/sgofferj/Documents/maps/seavox_v19/seavox_v19.json"
-# Cache dir: use /tmp for now, but also check output/.cache
-CACHE_DIR = "/tmp/water_mask_cache"
+# Cache dir: user cache on the main disk (never RAM-backed /tmp).
+_CACHE_HOME = os.getenv(
+    "XDG_CACHE_HOME", os.path.join(os.path.expanduser("~"), ".cache")
+)
+CACHE_DIR = os.getenv(
+    "WATER_MASK_CACHE_DIR",
+    os.path.join(_CACHE_HOME, "sentinel-pipeline", "water_mask"),
+)
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 # Load SeaVox geometry once (in EPSG:4326)

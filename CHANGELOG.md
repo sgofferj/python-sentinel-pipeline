@@ -4,6 +4,82 @@ All notable changes since 01MAR2026.
 
 ---
 
+## Unreleased — S2 Version Cleanup Matches Tile Naming
+
+### Fixed
+- **`CLEANUP_S2_VERSIONS` never removed anything** (`cleanup.py`): `find_s2_excess_versions()` skipped every product because it required a `"S2"` base-name prefix and matched the tile with `_T(\d{2}[A-Z]{3})_`, while S2 outputs are named `<tile>-<acq>Z-<product>` (e.g. `T35VMF-20261007T094041Z-NDVI`, from `functions_s2.py` `f"{utm}-{time_str}"`). The same prefix gate also disabled day-based S2 cleanup, since `find_outdated_products(..., prefix="S2")` used the same `startswith("S2")` test. Both now use `_S2_NAME_RE = ^(T\d{2}[A-Z]{3})-(\d{8}T\d{6})Z-`.
+- **Version cap counted product types, not acquisitions**: with the regex fixed, `max_versions=1` would have kept only one sidecar (e.g. `-NDVI`) and deleted the other four types of the same pass. Products are now grouped by tile **and** acquisition timestamp, so all types of the N newest acquisitions are kept and excess acquisitions are removed together.
+
+### Verified
+- Live output (760 S2 sidecars): `find_s2_excess_versions(1)` now finds 635 excess products across 20 tiles (previously 0); `find_outdated_products(60, prefix="S2")` finds 85 (previously 0).
+- `py_compile cleanup.py`.
+
+---
+
+
+## Unreleased — S1 Overpass Offset, Bluesky Embed Fix & Stale S2 Re-Scan
+
+### Fixed
+- **Sentinel-1 overpass swaths in the wrong place** (`overflight_predictor.py`): the predictor drew every swath centred on the nadir track, but Sentinel-1 IW is right-looking. The 250 km swath actually sits ~365–615 km to the right of the ground track. Verified against the real S1C (2026-11-24T16:04:32Z ascending, 2026-11-24T04:49:35Z descending) and S1D (2026-11-22T15:31:35Z) catalog footprints: centred = 0 % overlap, offset = ~94–100 %. Added `SWATH_OFFSET_M = {"S1": 490_000, "S2": 0, "S3": 0}`, fixed the left/right bearing labels, and made detection test the *actual* (offset) swath polygon against the configured boxes instead of the nadir sub-point. The old predictor reported a 15:06 S1 pass whose imaged swath was east of the box; it now reports the real 15:56 S1D pass (54 % of the Suomenlahti box, 100 % of Valkeakoski/Kunda/Upinniemi/MK3) and the 04:32 S1C pass (100 % of Kunda/Ust-Luga/Vysotsk/MK1/MK2).
+- **Bluesky posts silently failing** (`roi_manager.py` `post_to_bsky()`): the direct import `from atproto_client.models.app.bsky.embed.images import Main, Image` raises `Image is not fully defined; you should define BlobRef, then call Image.model_rebuild()` on `atproto` 0.0.75, so every post since 2026-11-13 failed while the ROI stage still reported success. Now uses `from atproto import Client, client_utils, models` and `models.AppBskyEmbedImages.Main/Image`; success/failure is written to the pipeline log.
+- **Old S2 products re-processed after a quiet spell** (`search.py`): the search watermark `time` only advances when a product is processed, so after weeks without new S2 the 48 h look-back reached back to the stale watermark and re-downloaded/re-rendered products already handled (e.g. the 2026-11-06 T35VPG on the 2026-11-25 run). Added `SEARCH_MAX_LOOKBACK_DAYS` (default 7) to clamp a log-derived start date. Explicit `S*_STARTDATE` overrides are unaffected.
+
+### Verified
+- `py_compile roi_manager.py overflight_predictor.py search.py`.
+- `predict_all()`: S1 swaths now overlap the box (54 %/52 %) and the ROIs; S2/S3 unchanged (nadir-centred).
+- `models.AppBskyEmbedImages.Main(images=[models.AppBskyEmbedImages.Image(...)])` builds cleanly on `atproto` 0.0.75.
+- `_bounded_start("2026-11-06T09:41:21Z")` → `2026-11-18…` (clamped); a recent watermark is unchanged.
+
+---
+
+## Unreleased — COG Finalizer Without CLI & Overflight TLE Fallback
+
+### Fixed
+- **"Processed: 0 S1, 0 S2, 0 S3" despite a successful render** (`cog_finalizer.py`): `convert_to_cog()`/`ensure_overviews()` shelled out to `gdal_translate`/`gdaladdo`. The first `gdal_translate` on `PATH` (`/usr/local/bin`) was broken (`libarmadillo.so.12: cannot open shared object file`), so every conversion failed in ~0.00 s, leaving raw 256px renders without overviews. `verify_finalized()` then raised for every product, so `processed_s1` stayed empty, sources were never removed, and the ROI/Bluesky/Apprise stage published nothing. Both functions now use the GDAL Python bindings (`gdal.Translate` with the COG driver, `BuildOverviews`), return success, and log failures. No dependency on external GDAL binaries.
+- **Overflight predictions frozen at September** (`overflight_predictor.py`): Celestrak has been unreachable (connect timeout), `fetch_tles()` returned `{}`, and `predict_all()` returned before writing the `overpass_*.geojson` files. Added a User-Agent, a per-satellite fallback to `tle.ivanstanojevic.me`, and a recent-disk-cache fallback (max age 7 days). If no TLE source is available the overlays are cleared instead of leaving months-old swaths. Fixed the double work by reusing the cache (`cached_at` is now refreshed).
+- **Lost product errors** (`pipelines.py`): per-product exceptions are now written to the pipeline log, and the notification body is logged before sending, so a zero-count summary is diagnosable.
+
+### Verified
+- Re-encoded a real raw S1 window (2048², 256px blocks) → COG (512px blocks, overviews `[2, 4]`, `COG_FINALIZED=YES`); `verify_finalized()` returns empty.
+- `fetch_tles()` returned 8/9 satellites via the mirror with Celestrak timing out; `predict_all()` rewrote `overpass_s1/s2/s3.geojson` with 2026-11-23 predictions (4/6/13 swath segments).
+- `py_compile cog_finalizer.py overflight_predictor.py pipelines.py`.
+
+---
+
+## Unreleased — Temp-Dir Quota Fix & Graceful Ctrl-C
+
+### Fixed
+- **`Disk quota exceeded` on large S1 acquisitions** (`constants.py`, `functions_s1.py`, `functions_s2.py`, `functions_s3.py`): intermediates were hardcoded to `/tmp`, which is tmpfs (7.8 G, ~6.3 G per-user quota). A single S1 pass wrote 5.8 GB (`vv_raw.tif`, `vh_raw.tif`, `vv.tif`, `vh.tif`) and hit EDQUOT mid-write. `TMP_DIR` now defaults to `$XDG_CACHE_HOME/sentinel-pipeline/tmp` (`~/.cache/...`, env override `TMP_DIR`), is exposed as `DIRS["TMP"]`, and is forced into `TMPDIR` + `CPL_TMPDIR`; startup prints `Using <dir> for temporary files`. All S1/S2/S3 intermediates use it, and `cleanup()` removes them (plus `*.grid.tif`) after every acquisition.
+- **SIGSEGV on Ctrl-C** (`functions.py`, `functions_s1.py`, `functions_s2.py`, `s1_calibrator.py`): Ctrl-C raised `KeyboardInterrupt` in the main thread, whose teardown closed the GDAL dataset while a writer thread was inside `TIFFWriteEncodedTile`. `graceful_shutdown()` now defers SIGINT/SIGTERM to a flag; S1/S2 renders and the threaded S1 calibrator stop their loops, drain/join workers, close handles, remove partial outputs, then re-raise `KeyboardInterrupt`. Helpers: `shutdown_requested()`, `queue_put_stop()`, `drain_and_join()`.
+
+### Changed
+- **`cleanup.py`** — `cleanup_temp_files()` scans `DIRS["TMP"]` plus legacy `/tmp`.
+- **`water_mask.py`** — cache moved to `~/.cache/sentinel-pipeline/water_mask` (env `WATER_MASK_CACHE_DIR`).
+- **`roi_manager.py` / `functions_s1_delta.py`** — `mkstemp(dir=c.DIRS["TMP"])`.
+- **`.env.example`** — documented `TMP_DIR`.
+
+### Verified
+- `py_compile` all changed modules; SIGINT sets the flag (no `KeyboardInterrupt`), previous handler restored, `drain_and_join` stops workers.
+- `TMP_DIR` override propagates to `TMPDIR`, `CPL_TMPDIR`, `gdal.GetConfigOption("CPL_TMPDIR")`, `tempfile.gettempdir()`.
+- `cleanup_temp_files()` removes stale `vv.tif` and `*.grid.tif` from the new temp dir.
+
+---
+
+## Unreleased — Viewer Layer-Dispose Fix (Remote Freeze on S1 Switch)
+
+### Fixed
+- **Viewer freeze when switching S1 products** (`viewer/js/app.js` `toggleLayer()`): deselecting a layer only called `setVisible(false)` — the `ol.layer.WebGLTile`, its GeoTIFF source, decoded-tile cache (hundreds of MB for 60k×44k S1 COGs) and in-flight 206 queue all stayed resident. Selecting the next product stacked a second full source on top until the tab thrashed and froze, with the new TIF looping 206 range requests as the overflowing tile cache evicted/refetched. Deselect now removes the layer from the map, disposes source + layer, and drops the `activeLayers` entry, so peak memory is bounded to the visible layers. Re-selecting rebuilds the source (refetch mitigated by browser cache — see nginx note below).
+- **Nginx site config** (`nginx/default.conf`, new): mountable into the official nginx image (`conf.d`). Viewer at `/`, output at `/imagery/` with Range-friendly settings: `*.tif` → 30d immutable (repeat views hit browser disk cache, ~zero server traffic), `inventory.json`/`legends.json`/`overpass_*.geojson` → 5 min must-revalidate (never immutable — they change every run), `gzip off` for imagery, `keepalive_requests 10000` for the hundreds of small 206s on high-RTT links.
+- **ROI crops were never COGs** (`roi_manager.py` `crop_product()`): plain 256px GTiff, no overviews, no conversion — and worse, they inherited a bogus `COG_FINALIZED=YES` tag from the parent via `gdal.Warp` metadata copy, so `is_cog()` skipped them forever. `crop_product()` now strips the inherited tag and runs `convert_to_cog` + `ensure_overviews`. `is_cog()` (`cog_finalizer.py`) no longer trusts the tag alone — it requires internal overviews too.
+- **FUSION wasted overview builds** (`correlate.py`): all three products ran `gdaladdo` *before* `gdal_translate -of COG`, which silently discards those overviews and builds its own. Reordered to convert → ensure → sidecar (canonical order, matching `functions_s1/s2/s3`); removed the now-unused `build_overviews_gdal()` + `subprocess` import.
+- **`ensure_overviews` failed on small ROI crops** (`cog_finalizer.py`): blind 2..32 ladder errors out on sub-tile levels (MK1/MK2/MK3, TEST files). Levels are now derived from raster size (only while `min_dim // level >= 128`); thumbnails <256px correctly get none.
+- **Repaired archive**: 231 existing overview-less TIFs converted in place (223 ROI crops → 512px + overviews, 8 S2 T34VFM stripes) plus the 4 GB overview-less S1 `S1_20260806T153134` (59k×43k). Verified: 0 files ≥256px without overviews; 12 zero-byte TIF leftovers from failed 2026-09-05/06 runs deleted (none were in the inventory).
+
+### Note
+- Bandwidth (100/50 Mbit) is not the bottleneck — per-tile throughput is `tile_size / RTT`, so caching + fewer concurrent sources is what un-stalls remote viewing. `immutable *.tif` is only safe because product filenames are acquisition-stamped; reprocessing in place under the same name would serve stale copies (see `nginx/default.conf` header).
+
+---
+
 ## 2026-08-31 — Sidecar Footprint Cleanup & Delta Stabilisation
 
 ### Fixed

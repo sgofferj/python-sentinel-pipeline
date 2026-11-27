@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from skyfield.api import Topos, load, EarthSatellite
+from shapely.geometry import Polygon, box as shapely_box  # type: ignore
 import functions as func
 import constants as c
 
@@ -48,6 +49,11 @@ SENTINELS = {
 }
 
 SWATH_WIDTH_M = {"S1": 250_000, "S2": 290_000, "S3": 1_400_000}
+# Cross-track distance from the ground track to the swath centre, positive to
+# the right of the flight direction. Sentinel-1 IW is right-looking, so its
+# 250 km swath sits ~365-615 km to the right of the nadir track, not centred
+# on it. Sentinel-2 MSI and Sentinel-3 are nadir-centred.
+SWATH_OFFSET_M = {"S1": 490_000, "S2": 0, "S3": 0}
 EARTH_RADIUS_M = 6_371_000
 STEP_MINUTES = 1
 
@@ -79,21 +85,32 @@ def _offset(lat: float, lon: float, bearing_deg: float, dist_m: float) -> "tuple
 
 
 def _swath_segment(
-    lat1: float, lon1: float, lat2: float, lon2: float, swath_half: float
+    lat1: float,
+    lon1: float,
+    lat2: float,
+    lon2: float,
+    swath_half: float,
+    offset_m: float = 0.0,
 ) -> List[List[float]]:
-    """Returns a GeoJSON Polygon ring for the swath between two sub-satellite points."""
+    """Returns a GeoJSON Polygon ring for the swath between two sub-satellite points.
+
+    ``offset_m`` shifts the swath centre to the right of the ground track
+    (used for Sentinel-1's right-looking IW swath).
+    """
     brg = _bearing(lat1, lon1, lat2, lon2)
-    # Perpendicular directions (left / right of travel)
-    brg_left = (brg + 90) % 360
-    brg_right = (brg - 90) % 360
+    # Perpendicular direction to the right of travel
+    brg_right = (brg + 90) % 360
 
-    # Four corners: forward-right, forward-left, backward-left, backward-right
-    fr_lon, fr_lat = _offset(lat2, lon2, brg_right, swath_half)
-    fl_lon, fl_lat = _offset(lat2, lon2, brg_left, swath_half)
-    bl_lon, bl_lat = _offset(lat1, lon1, brg_left, swath_half)
-    br_lon, br_lat = _offset(lat1, lon1, brg_right, swath_half)
+    near = offset_m - swath_half
+    far = offset_m + swath_half
 
-    return [[fr_lon, fr_lat], [fl_lon, fl_lat], [bl_lon, bl_lat], [br_lon, br_lat], [fr_lon, fr_lat]]
+    # Four corners: forward-near, forward-far, backward-far, backward-near
+    fn_lon, fn_lat = _offset(lat2, lon2, brg_right, near)
+    ff_lon, ff_lat = _offset(lat2, lon2, brg_right, far)
+    bf_lon, bf_lat = _offset(lat1, lon1, brg_right, far)
+    bn_lon, bn_lat = _offset(lat1, lon1, brg_right, near)
+
+    return [[fn_lon, fn_lat], [ff_lon, ff_lat], [bf_lon, bf_lat], [bn_lon, bn_lat], [fn_lon, fn_lat]]
 
 
 def get_boxes_union(box_str: str) -> Optional[tuple[float, float, float, float]]:
@@ -142,66 +159,137 @@ def get_env_mapping() -> Dict[str, str]:
 
 
 TLE_CACHE_TTL = timedelta(hours=2)
+# Never predict from a cache older than this: stale elements drift badly.
+TLE_CACHE_MAX_AGE = timedelta(days=7)
 TLE_CACHE_PATH = os.path.join(c.DATA_DIR, "output", ".tle_cache.json")
+# Celestrak has been intermittently unreachable (blocked/DNS/connect timeout).
+# ivanstanojevic.me mirrors the same GP data and has been reliable.
+TLE_FALLBACK_URL = "https://tle.ivanstanojevic.me/api/tle/{norad}"
+TLE_USER_AGENT = (
+    "python-sentinel-pipeline/1.0 "
+    "(+https://github.com/sgofferj/python-sentinel-pipeline)"
+)
+
+
+def _all_norad_ids() -> set[int]:
+    ids: set[int] = set()
+    for sat_type in SENTINELS.values():
+        ids.update(sat_type.values())
+    return ids
+
+
+def _fetch_celestrak(norad_id: int, requests: Any) -> Optional[List[str]]:
+    url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=tle"
+    # Short timeout: when Celestrak is blocked we want the mirror fast.
+    resp = requests.get(url, timeout=8, headers={"User-Agent": TLE_USER_AGENT})
+    resp.raise_for_status()
+    lines = resp.text.strip().splitlines()
+    if len(lines) >= 3:
+        return [lines[0].strip(), lines[1], lines[2]]
+    return None
+
+
+def _fetch_fallback(norad_id: int, requests: Any) -> Optional[List[str]]:
+    resp = requests.get(
+        TLE_FALLBACK_URL.format(norad=norad_id),
+        timeout=20,
+        headers={"User-Agent": TLE_USER_AGENT},
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    line1 = data.get("line1")
+    line2 = data.get("line2")
+    if not line1 or not line2:
+        return None
+    return [data.get("name") or f"NORAD {norad_id}", line1, line2]
 
 
 def fetch_tles() -> Dict[int, List[str]]:
-    """Fetches TLEs from Celestrak for all Sentinel NORAD IDs concurrently.
-    Results are cached to disk for TLE_CACHE_TTL to avoid redundant requests.
+    """Fetches TLEs for all Sentinel NORAD IDs, with fallbacks.
+
+    Order: fresh Celestrak -> fresh ivanstanojevic mirror -> recent disk
+    cache. The mirror keeps overflight predictions working when Celestrak is
+    unreachable; the cache is only used when it is recent enough to be
+    trustworthy.
     """
     now = datetime.now(timezone.utc)
 
-    # Try loading from cache
-    cached: dict[str, Any] = {}
+    cached_tles: Dict[int, List[str]] = {}
+    cache_age: Optional[timedelta] = None
     if os.path.exists(TLE_CACHE_PATH):
         try:
             with open(TLE_CACHE_PATH, "r") as f:
                 cached = json.load(f)
-            cached_at = datetime.fromisoformat(cached.get("cached_at", "2000-01-01T00:00:00+00:00"))
-            if now - cached_at < TLE_CACHE_TTL:
-                tles: dict[int, list[str]] = {}
-                for k, v in cached.get("tles", {}).items():
-                    tles[int(k)] = v
-                if tles:
-                    return tles
+            cached_at = datetime.fromisoformat(
+                cached.get("cached_at", "2000-01-01T00:00:00+00:00")
+            )
+            cache_age = now - cached_at
+            for k, v in cached.get("tles", {}).items():
+                if isinstance(v, list) and len(v) >= 3:
+                    cached_tles[int(k)] = v
+            if cache_age < TLE_CACHE_TTL and cached_tles:
+                return cached_tles
         except Exception:
             pass
 
-    # Fetch fresh TLEs
     from concurrent.futures import ThreadPoolExecutor, as_completed
     import requests  # type: ignore[import-untyped]
 
-    ids: set[int] = set()
-    for sat_type in SENTINELS.values():
-        ids.update(sat_type.values())
+    ids = _all_norad_ids()
+    tles: Dict[int, List[str]] = {}
 
-    def _fetch_one(norad_id: int) -> tuple[int, list[str]] | None:
-        try:
-            url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT=tle"
-            resp = requests.get(url, timeout=20)
-            resp.raise_for_status()
-            lines = resp.text.strip().splitlines()
-            if len(lines) >= 3:
-                return (norad_id, [lines[0].strip(), lines[1], lines[2]])
-        except Exception:
-            pass
-        return None
+    def _run(fetcher: Any, label: str, wanted: set[int]) -> None:
+        if not wanted:
+            return
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {pool.submit(fetcher, nid, requests): nid for nid in wanted}
+            for future in as_completed(futures):
+                nid = futures[future]
+                try:
+                    data = future.result()
+                except Exception as e:  # pylint: disable=broad-exception-caught
+                    func.perf_logger.log_info(
+                        f"TLE {label} fetch failed for {nid}: {e}"
+                    )
+                    continue
+                if data:
+                    tles[nid] = data
 
-    tles = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {pool.submit(_fetch_one, nid): nid for nid in ids}
-        for future in as_completed(futures):
-            result = future.result()
-            if result is not None:
-                nid, data = result
-                tles[nid] = data
+    _run(_fetch_celestrak, "celestrak", set(ids))
+    missing = ids - set(tles)
+    if missing:
+        func.perf_logger.log_info(
+            f"Celestrak returned {len(tles)}/{len(ids)} TLEs; "
+            f"trying mirror for {len(missing)}."
+        )
+        _run(_fetch_fallback, "mirror", missing)
 
-    # Write to cache
+    missing = ids - set(tles)
+    if missing and cache_age is not None and cache_age < TLE_CACHE_MAX_AGE:
+        func.perf_logger.log_info(
+            f"Using cached TLEs for {len(missing)} satellite(s) "
+            f"(age {cache_age})."
+        )
+        for nid in missing:
+            if nid in cached_tles:
+                tles[nid] = cached_tles[nid]
+    elif missing:
+        func.perf_logger.log_info(
+            f"No fresh or recent TLEs for {len(missing)} satellite(s)."
+        )
+
     if tles:
         try:
             os.makedirs(os.path.dirname(TLE_CACHE_PATH), exist_ok=True)
             with open(TLE_CACHE_PATH, "w") as f:
-                json.dump({"cached_at": now.isoformat(), "tles": {str(k): v for k, v in tles.items()}}, f, indent=2)
+                json.dump(
+                    {
+                        "cached_at": now.isoformat(),
+                        "tles": {str(k): v for k, v in tles.items()},
+                    },
+                    f,
+                    indent=2,
+                )
         except Exception:
             pass
 
@@ -296,6 +384,26 @@ def _point_near_boxes(lat: float, lon: float, parsed_boxes: List[BoxTuple], marg
     return False
 
 
+def _box_polygons(parsed_boxes: List[BoxTuple]) -> List[Any]:
+    """Build shapely polygons for the configured boxes."""
+    return [shapely_box(w, s, e, n) for w, s, e, n in parsed_boxes]
+
+
+def _swath_intersects_boxes(
+    lat1: float,
+    lon1: float,
+    lat2: float,
+    lon2: float,
+    box_polys: List[Any],
+    swath_half: float,
+    offset_m: float,
+) -> bool:
+    """True if the actual (possibly offset) swath segment intersects a box."""
+    ring = _swath_segment(lat1, lon1, lat2, lon2, swath_half, offset_m)
+    swath = Polygon(ring)
+    return any(swath.intersects(b) for b in box_polys)
+
+
 def build_swath_geojson(
     mission: str,
     pass_track: Dict[str, Any],
@@ -303,13 +411,14 @@ def build_swath_geojson(
     """Builds a GeoJSON FeatureCollection of swath rectangles for a pass."""
     steps = pass_track["steps"]
     swath_half = SWATH_WIDTH_M[mission] / 2.0
+    offset_m = SWATH_OFFSET_M.get(mission, 0.0)
 
     features = []
     for i in range(len(steps) - 1):
         lat1, lon1, dt1 = steps[i]
         lat2, lon2, dt2 = steps[i + 1]
 
-        ring = _swath_segment(lat1, lon1, lat2, lon2, swath_half)
+        ring = _swath_segment(lat1, lon1, lat2, lon2, swath_half, offset_m)
 
         ts_str = dt1.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -396,6 +505,16 @@ def predict_all() -> List[Dict[str, Any]]:
     tles = fetch_tles()
     _t_tle = time.time()
     if not tles:
+        # Clear the viewer's overlays instead of leaving months-old swaths
+        # that look like current predictions.
+        func.perf_logger.log_info(
+            "No TLEs available from Celestrak, the mirror or a recent cache; "
+            "clearing overpass overlays."
+        )
+        for mission in SENTINELS:
+            write_overpass_geojson(
+                mission, {"type": "FeatureCollection", "features": []}
+            )
         return []
 
     coord_to_label = get_env_mapping()
@@ -437,7 +556,21 @@ def predict_all() -> List[Dict[str, Any]]:
             continue
 
         swath_half = SWATH_WIDTH_M[mission] / 2.0
-        margin_deg = math.degrees(swath_half / EARTH_RADIUS_M)
+        offset_m = SWATH_OFFSET_M.get(mission, 0.0)
+        box_polys = _box_polygons(parsed_boxes)
+
+        # Generous pre-filter radius: the swath can be offset up to
+        # (|offset| + half) from the sub-satellite point, plus the largest
+        # box radius. This only skips steps on the far side of the planet.
+        max_radius_deg = 0.0
+        for w, s, e, n in parsed_boxes:
+            cy = (s + n) / 2.0
+            dx = (e - w) / 2.0 * math.cos(math.radians(cy))
+            dy = (n - s) / 2.0
+            max_radius_deg = max(max_radius_deg, math.hypot(dx, dy))
+        margin_deg = (
+            math.degrees((abs(offset_m) + swath_half) / EARTH_RADIUS_M) + max_radius_deg
+        )
 
         pass_tracks: List[Dict[str, Any]] = []
         _t_prop = time.time()
@@ -462,13 +595,16 @@ def predict_all() -> List[Dict[str, Any]]:
                 dt += step_td
 
             near_indices: set[int] = set()
-            for i, (lat, lon, _) in enumerate(steps):
-                if _point_near_boxes(lat, lon, parsed_boxes, margin_deg):
+            for i in range(len(steps) - 1):
+                lat1, lon1, _ = steps[i]
+                lat2, lon2, _ = steps[i + 1]
+                if not _point_near_boxes(lat1, lon1, parsed_boxes, margin_deg):
+                    continue
+                if _swath_intersects_boxes(
+                    lat1, lon1, lat2, lon2, box_polys, swath_half, offset_m
+                ):
                     near_indices.add(i)
-                    if i > 0:
-                        near_indices.add(i - 1)
-                    if i < len(steps) - 1:
-                        near_indices.add(i + 1)
+                    near_indices.add(i + 1)
 
             sorted_idx = sorted(near_indices)
             current_pass: list[int] = []

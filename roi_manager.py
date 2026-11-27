@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Tuple, Optional
 
 import pillow_heif  # type: ignore
 import requests  # type: ignore
-from atproto import Client, client_utils  # type: ignore
+from atproto import Client, client_utils, models  # type: ignore
 from osgeo import gdal  # type: ignore
 from PIL import Image
 from shapely.geometry import box, shape  # type: ignore
@@ -139,6 +139,19 @@ def crop_product(src_paths: List[str], dst_path: str, bbox_str: str) -> bool:
             dstAlpha=True,
         )
         gdal.Warp(dst_path, src_paths, options=warp_options)
+        # gdal.Warp copies source dataset metadata, including a possibly
+        # inherited COG_FINALIZED=YES tag from the (converted) parent. The
+        # crop itself is a plain 256px GTiff without overviews at this point,
+        # so strip the misleading tag before finalizing.
+        try:
+            ds = gdal.Open(dst_path, gdal.GA_Update)
+            if ds is not None:
+                ds.SetMetadataItem(cog.COG_TAG, None)
+                ds = None
+        except Exception:
+            pass
+        cog.convert_to_cog(dst_path)
+        cog.ensure_overviews(dst_path)
         return True
     except Exception as e:
         print(f"Error cropping {src_paths} to ROI: {e}", flush=True)
@@ -293,15 +306,17 @@ def _compute_roi_delta(
     """Create ROI delta visual (RGBA) via warped VV difference. Handles multi-slice mosaic."""
     tmp_new = tmp_old = tmp_vh = None
     try:
-        fd, tmp_new = tempfile.mkstemp(suffix="_delta_new.tif")
+        fd, tmp_new = tempfile.mkstemp(suffix="_delta_new.tif", dir=c.DIRS["TMP"])
         os.close(fd)
-        fd, tmp_old = tempfile.mkstemp(suffix="_delta_old.tif")
+        fd, tmp_old = tempfile.mkstemp(suffix="_delta_old.tif", dir=c.DIRS["TMP"])
         os.close(fd)
         if vh_paths_new:
             # Check if any VH ana exists
             has_vh = any(os.path.exists(p) for p in vh_paths_new)
             if has_vh:
-                fd, tmp_vh = tempfile.mkstemp(suffix="_delta_vh.tif")
+                fd, tmp_vh = tempfile.mkstemp(
+                    suffix="_delta_vh.tif", dir=c.DIRS["TMP"]
+                )
                 os.close(fd)
         if not _warp_analytic_to_roi(ana_paths_new, bbox_str, tmp_new):
             return False
@@ -796,7 +811,7 @@ def check_thermal_anomaly(
     apprise_url: str,
 ) -> bool:
     """Crop analtic S3 BT to ROI, check max BT against threshold, send Apprise alert."""
-    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".tif")
+    tmp_fd, tmp_path = tempfile.mkstemp(suffix=".tif", dir=c.DIRS["TMP"])
     os.close(tmp_fd)
     try:
         if not crop_product(ana_src_paths, tmp_path, roi_bbox_str):
@@ -881,14 +896,9 @@ def post_to_bsky(
             img_data = f.read()
             upload = client.upload_blob(img_data)
 
-        from atproto_client.models.app.bsky.embed.images import (  # type: ignore
-            Main,
-            Image as BskyImage,
-        )
-
-        embed = Main(
+        embed = models.AppBskyEmbedImages.Main(
             images=[
-                BskyImage(
+                models.AppBskyEmbedImages.Image(
                     alt=f"{human_prod} image of {roi_name} ({acq_time})",
                     image=upload.blob,
                 )
@@ -897,9 +907,11 @@ def post_to_bsky(
 
         client.send_post(text=tb, embed=embed)
         print(f"Successfully posted {roi_name} to Bluesky.", flush=True)
+        func.perf_logger.log_info(f"Bluesky: posted {roi_name} {product_type} {acq_time}")
         return True
     except Exception as e:
         print(f"Error posting to Bluesky: {e}", flush=True)
+        func.perf_logger.log_info(f"Bluesky: FAILED to post {roi_name} {product_type} {acq_time}: {e}")
         return False
 
 

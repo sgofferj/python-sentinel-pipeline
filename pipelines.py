@@ -17,6 +17,7 @@ Now honors processed-file logging only after successful handling.
 """
 
 import argparse
+import errno
 import os
 import subprocess
 import time
@@ -88,6 +89,31 @@ s1_boxes: List[str] = func.get_boxes(S1_BOX)
 s2_boxes: List[str] = func.get_boxes(S2_BOX)
 s3_boxes: List[str] = func.get_boxes(S3_BOX)
 
+FINALIZE_MARKER: str = os.path.join(c.DIRS["OUT"], ".finalize_pending")
+
+
+def _mark_finalize_pending() -> None:
+    """Record that processed outputs still need inventory/ROI finalization.
+
+    Source datasets are deleted as soon as their product succeeds, so a crash
+    before the finalization stage would otherwise leave the viewer inventory
+    stale with no local source left to trigger a rebuild on the next run.
+    """
+    try:
+        with open(FINALIZE_MARKER, "w", encoding="utf-8") as f:
+            f.write(func.this_moment())
+    except OSError as error:
+        print(f"Warning: could not write finalize marker: {error}", flush=True)
+
+
+def _clear_finalize_pending() -> None:
+    try:
+        os.remove(FINALIZE_MARKER)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"Warning: could not remove finalize marker: {error}", flush=True)
+
 
 def download_products(
     search_result: Dict[str, List[Dict[str, Any]]],
@@ -124,6 +150,53 @@ def download_products(
         f"Downloads phase complete. {len(ready_products)} products ready.", flush=True
     )
     return ready_products
+
+
+def _is_no_space_error(error: BaseException) -> bool:
+    """True for ENOSPC, including the variants wrapped in GDAL errors."""
+    if getattr(error, "errno", None) == errno.ENOSPC:
+        return True
+    text = str(error).lower()
+    return "no space left on device" in text or "enospc" in text
+
+
+def _mark_processed(sat: str, feat: Dict[str, Any]) -> bool:
+    """Persist a successfully handled product immediately.
+
+    The search log is the resume watermark. Writing it per product (instead
+    of once after the whole batch) means a crash cannot force the next run to
+    re-download/re-process everything that was already completed.
+
+    Returns False if the log could not be updated, in which case the caller
+    must keep the source dataset so the product is not lost.
+    """
+    # Record the pending finalization before the caller can delete the source.
+    _mark_finalize_pending()
+    try:
+        search.update_last_run(sat, [feat])
+        return True
+    except Exception as error:  # pylint: disable=broad-exception-caught
+        print(f"Warning: could not update {sat} search log: {error}", flush=True)
+        if _is_no_space_error(error):
+            print(
+                f"Disk full while recording {sat} product; keeping source for retry.",
+                flush=True,
+            )
+        return False
+
+
+def _remove_source_after_success(feat: Dict[str, Any]) -> None:
+    """Delete one downloaded source dataset after it was fully processed.
+
+    Called only after run_pipeline returned and the search log was written.
+    On any failure the caller skips this, so if the disk filled up during the
+    render/finalize stage the source stays around for a retry.
+    """
+    if not CLEANUP_RAW:
+        return
+    filename = feat["properties"]["title"]
+    source_path = os.path.join(c.DIRS["DL"], filename)
+    cleanup.remove_source_product(source_path)
 
 
 def scan_local_products() -> Dict[str, List[Dict[str, Any]]]:
@@ -267,7 +340,9 @@ if __name__ == "__main__":
             print("\n--- Sentinel 3 Downloads ---", flush=True)
             s3_ready = download_products(s3_res)
 
-    # 3. Process Phase
+    # From here on source datasets may be deleted per product, so each
+    # successful product records pending finalization before its source goes
+    # away (see _mark_processed).
     processed_s1 = []
     if "S1" in PIPELINES_LIST and s1_ready:
         print("\n--- Sentinel 1 Processing ---", flush=True)
@@ -280,12 +355,14 @@ if __name__ == "__main__":
                     s1.run_pipeline(ds_obj, S1_PROCESSES, FUSION_PROCESSES)
                     ds_obj = None
                     processed_s1.append(feat)
+                    if _mark_processed("s1", feat):
+                        _remove_source_after_success(feat)
                 except Exception as e:
                     print(f"Error processing S1 product {filename}: {e}", flush=True)
+                    func.perf_logger.log_info(
+                        f"Error processing S1 product {filename}: {e}"
+                    )
 
-        # Update log ONLY after successful processing and NOT in --downloaded mode
-        if processed_s1 and not args.downloaded:
-            search.update_last_run("s1", processed_s1)
         print("S1 Processing phase complete.", flush=True)
 
     processed_s2 = []
@@ -307,11 +384,14 @@ if __name__ == "__main__":
                     s2.run_pipeline(ds_obj, S2_PROCESSES, FUSION_PROCESSES)
                     ds_obj = None
                     processed_s2.append(feat)
+                    if _mark_processed("s2", feat):
+                        _remove_source_after_success(feat)
                 except Exception as e:
                     print(f"Error processing S2 product {filename}: {e}", flush=True)
+                    func.perf_logger.log_info(
+                        f"Error processing S2 product {filename}: {e}"
+                    )
 
-        if processed_s2 and not args.downloaded:
-            search.update_last_run("s2", processed_s2)
         print("S2 Processing phase complete.", flush=True)
 
     processed_s3 = []
@@ -331,19 +411,27 @@ if __name__ == "__main__":
                         cloud_cover=cloud_cover,
                     )
                     processed_s3.append(feat)
+                    if _mark_processed("s3", feat):
+                        _remove_source_after_success(feat)
                 except Exception as e:
                     print(f"Error processing S3 product {filename}: {e}", flush=True)
+                    func.perf_logger.log_info(
+                        f"Error processing S3 product {filename}: {e}"
+                    )
 
-        if processed_s3 and not args.downloaded:
-            search.update_last_run("s3", processed_s3)
         print("S3 Processing phase complete.", flush=True)
 
     # 4. Finalization (Fusion & Inventory)
-    should_finalize = bool(processed_s1 or processed_s2 or processed_s3)
+    should_finalize = bool(
+        processed_s1
+        or processed_s2
+        or processed_s3
+        or os.path.exists(FINALIZE_MARKER)
+    )
     fusion_count = 0
     roi_count = 0
     delta_count = 0
-    if args.downloaded and (s1_ready or s2_ready):
+    if args.downloaded and (s1_ready or s2_ready or s3_ready):
         should_finalize = True
 
     if should_finalize:
@@ -354,14 +442,7 @@ if __name__ == "__main__":
         inventory_manager.rebuild_inventory()
         # ROI Stage (includes S1 DELTA via products[] e.g. Kronstadt with combining & notifications)
         roi_count = roi_manager.run_roi_stage()
-
-        # Immediate cleanup of raw data if enabled
-        if CLEANUP_RAW:
-            print(
-                "\nCleaning up ALL source .SAFE/.SEN3 directories...",
-                flush=True,
-            )
-            cleanup.cleanup_all_source_data(dry_run=False)
+        _clear_finalize_pending()
     else:
         print("\nNothing new to finalize.", flush=True)
 
@@ -407,6 +488,7 @@ if __name__ == "__main__":
     if should_finalize:
         msg += "\nInventory updated."
 
+    func.perf_logger.log_info("Notification: " + msg.replace("\n", " | "))
     notifications.send_notification(msg)
 
     if args.shutdown:
