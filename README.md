@@ -63,7 +63,7 @@ Settings are handled via a `.env` file. The pipeline supports dynamic variable e
 | `CLEANUP_S1_DAYS`   | Override `CLEANUP_DAYS` for Sentinel-1 products only                       | —       |
 | `CLEANUP_S2_DAYS`   | Override `CLEANUP_DAYS` for Sentinel-2 products only                       | —       |
 | `CLEANUP_S3_DAYS`   | Override `CLEANUP_DAYS` for Sentinel-3 products only                       | —       |
-| `CLEANUP_S2_VERSIONS` | Keep at most N S2 products per UTM tile (overrides `CLEANUP_S2_DAYS`)       | —       |
+| `CLEANUP_S2_VERSIONS` | Keep at most N S2 acquisitions per UTM tile (OR with `CLEANUP_S2_DAYS`)    | —       |
 | `CLEANUP_FUSION_DAYS` | Override `CLEANUP_DAYS` for fusion products only (RADAR-BURN, etc.)      | —       |
 | `CLEANUP_RAW`       | Delete source .SAFE/.SEN3 directories immediately after processing          | `True`  |
 | `EXECUTE_AFTER_PIPELINE` | Optional command or script to run after pipeline (e.g., rsync)       | —       |

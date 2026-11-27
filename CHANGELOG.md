@@ -4,6 +4,19 @@ All notable changes since 01MAR2026.
 
 ---
 
+## Unreleased — S2 Version Cleanup Matches Tile Naming
+
+### Fixed
+- **`CLEANUP_S2_VERSIONS` never removed anything** (`cleanup.py`): `find_s2_excess_versions()` skipped every product because it required a `"S2"` base-name prefix and matched the tile with `_T(\d{2}[A-Z]{3})_`, while S2 outputs are named `<tile>-<acq>Z-<product>` (e.g. `T35VMF-20261007T094041Z-NDVI`, from `functions_s2.py` `f"{utm}-{time_str}"`). The same prefix gate also disabled day-based S2 cleanup, since `find_outdated_products(..., prefix="S2")` used the same `startswith("S2")` test. Both now use `_S2_NAME_RE = ^(T\d{2}[A-Z]{3})-(\d{8}T\d{6})Z-`.
+- **Version cap counted product types, not acquisitions**: with the regex fixed, `max_versions=1` would have kept only one sidecar (e.g. `-NDVI`) and deleted the other four types of the same pass. Products are now grouped by tile **and** acquisition timestamp, so all types of the N newest acquisitions are kept and excess acquisitions are removed together.
+
+### Verified
+- Live output (760 S2 sidecars): `find_s2_excess_versions(1)` now finds 635 excess products across 20 tiles (previously 0); `find_outdated_products(60, prefix="S2")` finds 85 (previously 0).
+- `py_compile cleanup.py`.
+
+---
+
+
 ## Unreleased — S1 Overpass Offset, Bluesky Embed Fix & Stale S2 Re-Scan
 
 ### Fixed

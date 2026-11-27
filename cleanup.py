@@ -26,6 +26,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import constants as c
 import inventory_manager
 
+# S2 products are named "<tile>-<acq timestamp>Z-<product>", e.g.
+# "T35VMF-20261007T094041Z-NDVI" (see functions_s2.py run_pipeline).
+_S2_NAME_RE = re.compile(r"^(T\d{2}[A-Z]{3})-(\d{8}T\d{6})Z-")
+
 
 def parse_args() -> argparse.Namespace:
     """Parses command line arguments."""
@@ -124,8 +128,12 @@ def find_outdated_products(
 
                 if acq_time and acq_time < cutoff_date:
                     base_name = file.replace(".json", "")
-                    if prefix and not base_name.startswith(prefix):
-                        continue
+                    if prefix:
+                        if prefix == "S2":
+                            if not _S2_NAME_RE.match(base_name):
+                                continue
+                        elif not base_name.startswith(prefix):
+                            continue
                     outdated.append(
                         {
                             "base_name": base_name,
@@ -232,16 +240,16 @@ def find_products_outside_search(
     return outdated
 
 
-_S2_TILE_RE = re.compile(r"_T(\d{2}[A-Z]{3})_")
-
-
 def find_s2_excess_versions(max_versions: int) -> List[Dict[str, Any]]:
     """Scans S2 visual products and returns those exceeding max_versions per tile.
 
-    Groups S2 products by their UTM grid tile (e.g. T35VPK) and keeps only
-    the N most recent ones. The rest are marked outdated regardless of age.
+    Products are grouped by UTM grid tile (e.g. T35VPK) and acquisition
+    (timestamp). Each acquisition has several product files (TCI-GF, NIRFC-GF,
+    AP-GF, NDVI, ...), which are kept or removed together. Only the N most
+    recent acquisitions per tile are kept; all products of older acquisitions
+    are marked outdated regardless of age.
     """
-    products_by_tile: Dict[str, List[Dict[str, Any]]] = {}
+    products_by_tile: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     visual_root = os.path.join(c.DIRS["OUT"], "visual")
 
     if not os.path.exists(visual_root):
@@ -249,45 +257,51 @@ def find_s2_excess_versions(max_versions: int) -> List[Dict[str, Any]]:
 
     for root, _, files in os.walk(visual_root):
         for file in files:
-            if file.endswith(".json") and file != "inventory.json":
-                json_path = os.path.join(root, file)
-                base_name = file.replace(".json", "")
+            if not file.endswith(".json") or file == "inventory.json":
+                continue
+            base_name = file[: -len(".json")]
+            match = _S2_NAME_RE.match(base_name)
+            if not match:
+                continue
+            tile, timestamp = match.group(1), match.group(2)
 
-                if not base_name.startswith("S2"):
-                    continue
-
-                match = _S2_TILE_RE.search(base_name)
-                if not match:
-                    continue
-                tile = match.group(1)
-
+            json_path = os.path.join(root, file)
+            try:
+                acq_time = datetime.strptime(timestamp, "%Y%m%dT%H%M%S").replace(
+                    tzinfo=timezone.utc
+                )
+            except ValueError:
                 acq_time = get_acquisition_time(json_path)
                 if acq_time is None:
                     continue
 
-                products_by_tile.setdefault(tile, []).append(
-                    {
-                        "base_name": base_name,
-                        "json_path": json_path,
-                        "acq_time": acq_time,
-                    }
-                )
+            products_by_tile.setdefault(tile, {}).setdefault(timestamp, []).append(
+                {
+                    "base_name": base_name,
+                    "json_path": json_path,
+                    "acq_time": acq_time,
+                }
+            )
 
     outdated: List[Dict[str, Any]] = []
-    for tile, products in products_by_tile.items():
-        products.sort(key=lambda p: p["acq_time"], reverse=True)
-        n_total = len(products)
+    for tile, acquisitions in products_by_tile.items():
+        ordered = sorted(acquisitions.keys(), reverse=True)
+        n_total = len(ordered)
         if n_total > max_versions:
-            excess = products[max_versions:]
+            excess = ordered[max_versions:]
+            n_products = sum(len(acquisitions[ts]) for ts in excess)
             print(
-                f"  Tile {tile}: {n_total} products, "
-                f"keeping {max_versions} newest, removing {len(excess)}.",
+                f"  Tile {tile}: {n_total} acquisitions, "
+                f"keeping {max_versions} newest, removing {len(excess)} "
+                f"({n_products} products).",
                 flush=True,
             )
-            outdated.extend(excess)
+            for ts in excess:
+                outdated.extend(acquisitions[ts])
         else:
             print(
-                f"  Tile {tile}: {n_total} products (\u2264{max_versions}), keeping all.",
+                f"  Tile {tile}: {n_total} acquisitions (\u2264{max_versions}), "
+                "keeping all.",
                 flush=True,
             )
 
@@ -1325,10 +1339,12 @@ def run_cleanup(
         s2_days: Override days for Sentinel-2 products (None = use `days`).
         s3_days: Override days for Sentinel-3 products (None = use `days`).
         fusion_days: Override days for fusion products (None = use `days`).
-        s2_versions: If set, keep at most this many S2 products per grid tile,
-                     discarding older ones regardless of age. When combined with
-                     day-based cleanup (CLEANUP_S2_DAYS or fallback CLEANUP_DAYS),
-                     products are removed if they exceed EITHER constraint.
+        s2_versions: If set, keep at most this many S2 acquisitions per grid
+                     tile (all product types of an acquisition are kept or
+                     removed together), discarding older acquisitions regardless
+                     of age. When combined with day-based cleanup (CLEANUP_S2_DAYS
+                     or fallback CLEANUP_DAYS), products are removed if they
+                     exceed EITHER constraint.
         prune_outside_search: If True, also remove products whose footprint bounds
                               fall outside all search boxes defined in .env
                               (S1_BOX, S2_BOX, S3_BOX).
